@@ -119,16 +119,22 @@ def setup_logging(log_path: Path | None) -> logging.Logger:
     logger.setLevel(logging.DEBUG)
     fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s",
                             "%Y-%m-%d %H:%M:%S")
-    ch = logging.StreamHandler(sys.stdout)
-    ch.setLevel(logging.DEBUG)
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    # The console already gets the coloured print_* output, so a console
+    # handler here would print every line twice. The logger writes to the
+    # file only. propagate=False plus a NullHandler also keeps WARNING/ERROR
+    # records from falling through to Python's lastResort stderr handler when
+    # no log file was requested.
+    logger.propagate = False
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
     if log_path:
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(fmt)
         logger.addHandler(fh)
         print_info(f"Logging to: {log_path}")
+    else:
+        logger.addHandler(logging.NullHandler())
     return logger
 
 
@@ -136,17 +142,49 @@ def setup_logging(log_path: Path | None) -> logging.Logger:
 # Coloured print helpers
 # ---------------------------------------------------------------------------
 
-def print_info(msg):        print(f"{Fore.CYAN}{msg}{Style.RESET_ALL}")
-def print_ok(msg):          print(f"  {Fore.GREEN}[OK]   {Style.RESET_ALL}{msg}")
-def print_skip(msg):        print(f"  {Fore.YELLOW}[SKIP] {Style.RESET_ALL}{msg}")
-def print_fail(msg):        print(f"  {Fore.RED}[FAIL] {Style.RESET_ALL}{msg}")
-def print_warn(msg):        print(f"  {Fore.YELLOW}[WARN] {Style.RESET_ALL}{msg}")
-def print_art(msg):         print(f"  {Fore.CYAN}[ART]  {Style.RESET_ALL}{msg}")
-def print_art_reuse(msg):   print(f"  {Fore.CYAN}[ART]  {Style.RESET_ALL}{msg} (reused)")
-def print_temp(msg):        print(f"  {Fore.YELLOW}[TEMP] {Style.RESET_ALL}{msg}")
-def print_success(msg):     print(f"{Fore.GREEN}{msg}{Style.RESET_ALL}")
-def print_dry(msg):         print(f"{Fore.MAGENTA}[DRY-RUN] {Style.RESET_ALL}{msg}")
-def print_header(msg):      print(f"\n{Fore.CYAN}{'─' * 60}\n  {msg}\n{'─' * 60}{Style.RESET_ALL}")
+# Thumbnails download in a thread pool, so every print goes through one lock;
+# otherwise concurrent [ART] lines interleave mid-line.
+_print_lock = threading.Lock()
+
+
+def _out(text: str = "") -> None:
+    with _print_lock:
+        print(text)
+
+
+def print_info(msg):        _out(f"{Fore.CYAN}{msg}{Style.RESET_ALL}")
+def print_ok(msg):          _out(f"  {Fore.GREEN}[OK]   {Style.RESET_ALL}{msg}")
+def print_skip(msg):        _out(f"  {Fore.YELLOW}[SKIP] {Style.RESET_ALL}{msg}")
+def print_fail(msg):        _out(f"  {Fore.RED}[FAIL] {Style.RESET_ALL}{msg}")
+def print_warn(msg):        _out(f"  {Fore.YELLOW}[WARN] {Style.RESET_ALL}{msg}")
+def print_art(msg):         _out(f"  {Fore.CYAN}[ART]  {Style.RESET_ALL}{msg}")
+def print_art_reuse(msg):   _out(f"  {Fore.CYAN}[ART]  {Style.RESET_ALL}{msg} (reused)")
+def print_temp(msg):        _out(f"  {Fore.YELLOW}[TEMP] {Style.RESET_ALL}{msg}")
+def print_success(msg):     _out(f"{Fore.GREEN}{msg}{Style.RESET_ALL}")
+def print_dry(msg):         _out(f"{Fore.MAGENTA}[DRY-RUN] {Style.RESET_ALL}{msg}")
+def print_header(msg):      _out(f"\n{Fore.CYAN}{'─' * 60}\n  {msg}\n{'─' * 60}{Style.RESET_ALL}")
+
+
+def safe_unlink(path: Path, attempts: int = 10, delay: float = 0.5) -> bool:
+    """
+    Delete a file without ever raising.
+
+    On Windows, Defender or the Search indexer can hold a freshly written file
+    open for a few seconds, so unlink() raises PermissionError (WinError 32).
+    os.replace/os.rename are retried by the patch above, but unlink is not, and
+    an unguarded failure inside a `finally` used to abort the whole run.
+    """
+    for _ in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            time.sleep(delay)
+        except OSError as e:
+            print_warn(f"Could not delete {path.name}: {e}")
+            return False
+    print_warn(f"Could not delete {path.name} (still locked) — remove it manually.")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -828,13 +866,13 @@ def download_image(url: str, dest: Path, timeout: int = 20) -> bool:
                 shutil.copyfileobj(response, fh, 64 * 1024)
     except Exception as e:
         print_warn(f"Could not download image: {e}")
-        dest.unlink(missing_ok=True)          # never leave a partial file behind
+        safe_unlink(dest)                     # never leave a partial file behind
         return False
 
     mime = sniff_image_mime(dest)
     if mime is None:
         print_warn(f"Discarding non-image response from {url}")
-        dest.unlink(missing_ok=True)
+        safe_unlink(dest)
         return False
     return True
 
@@ -848,7 +886,7 @@ def download_first_available(urls: list[str], dest: Path) -> str | None:
     for url in urls:
         if download_image(url, dest) and dest.exists() and dest.stat().st_size > 0:
             return url
-        dest.unlink(missing_ok=True)
+        safe_unlink(dest)
     return None
 
 
@@ -888,7 +926,7 @@ def crop_to_square(src: Path, dest: Path, size: int) -> bool:
         print_warn(f"ffmpeg exception while cropping artwork: {e}")
         return False
     finally:
-        temp.unlink(missing_ok=True)
+        safe_unlink(temp)
 
 
 def probe_file_metadata(path: Path) -> dict:
@@ -958,41 +996,68 @@ def _verify_muxed_output(path: Path, original: Path) -> bool:
     return probe_file_metadata(path)["has_artwork"]
 
 
+MUX_ATTEMPTS = 4
+
+_log = logging.getLogger("ytm-dlp")
+
+
 def mux_artwork(audio: Path, image: Path, ext: str) -> bool:
     """Attach artwork to an MP4/M4A file using an attached_pic video stream."""
-    # NOTE: tempfile.NamedTemporaryFile(delete=True) cannot be used here — on
-    # Windows it opens the file with an exclusive delete-on-close handle, so
-    # ffmpeg cannot open it for writing. mkstemp + close gives us a unique,
-    # unlocked, same-directory path instead.
-    fd, tmp_name = tempfile.mkstemp(dir=str(audio.parent), suffix=f".{ext}")
-    os.close(fd)
-    temp = Path(tmp_name)
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-y",
-             "-i", str(audio), "-i", str(image),
-             "-map", "0", "-map", "1",
-             "-c", "copy", "-disposition:v:0", "attached_pic",
-             str(temp), "-hide_banner", "-loglevel", "error"],
-            capture_output=True, text=True
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or "").strip().splitlines()
-            print_warn(
-                f"ffmpeg refused to attach artwork: "
-                f"{detail[-1] if detail else f'exit {proc.returncode}'}"
+    for attempt in range(1, MUX_ATTEMPTS + 1):
+        # NOTE: tempfile.NamedTemporaryFile(delete=True) cannot be used here —
+        # on Windows it opens the file with an exclusive delete-on-close
+        # handle, so ffmpeg cannot open it for writing. mkstemp + close gives
+        # a unique, unlocked, same-directory path instead.
+        #
+        # A fresh name is used for every attempt: a path that Defender or the
+        # indexer has locked once is likely to stay locked. The ".temp.<ext>"
+        # suffix means a stray leftover is excluded from the track globs and
+        # removed by cleanup_yt_dlp_temps() on the next run.
+        fd, tmp_name = tempfile.mkstemp(dir=str(audio.parent), prefix="ytmmux_",
+                                        suffix=f".temp.{ext}")
+        os.close(fd)
+        temp = Path(tmp_name)
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-y",
+                 "-i", str(audio), "-i", str(image),
+                 # 0:a, not 0 — a source can carry a stray data stream
+                 # (codec bin_data), which the mp4 muxer cannot write.
+                 "-map", "0:a", "-map", "1",
+                 "-c", "copy", "-disposition:v:0", "attached_pic",
+                 str(temp), "-hide_banner", "-loglevel", "error"],
+                capture_output=True, text=True
             )
+            if proc.returncode != 0:
+                stderr = (proc.stderr or "").strip()
+                if "permission denied" in stderr.lower() and attempt < MUX_ATTEMPTS:
+                    wait = 2 ** (attempt - 1)
+                    _log.warning("ffmpeg permission denied on %s (attempt %d/%d) — "
+                                 "retrying in %ds", audio.name, attempt,
+                                 MUX_ATTEMPTS, wait)
+                    time.sleep(wait)
+                    continue                      # finally removes this temp
+                lines = stderr.splitlines()
+                print_warn(
+                    f"ffmpeg refused to attach artwork: "
+                    f"{lines[-1] if lines else f'exit {proc.returncode}'}"
+                )
+                _log.error("ffmpeg failed for %s (exit %s):\n%s",
+                           audio.name, proc.returncode, stderr or "(no stderr)")
+                return False
+            if not _verify_muxed_output(temp, audio):
+                print_warn("ffmpeg produced an unusable output — keeping original file.")
+                _log.error("Muxed output for %s failed verification.", audio.name)
+                return False
+            temp.replace(audio)
+            return True
+        except Exception as e:
+            print_warn(f"ffmpeg exception: {e}")
+            _log.exception("ffmpeg exception while muxing %s", audio.name)
             return False
-        if not _verify_muxed_output(temp, audio):
-            print_warn("ffmpeg produced an unusable output — keeping original file.")
-            return False
-        temp.replace(audio)
-        return True
-    except Exception as e:
-        print_warn(f"ffmpeg exception: {e}")
-        return False
-    finally:
-        temp.unlink(missing_ok=True)
+        finally:
+            safe_unlink(temp)
+    return False
 
 
 def embed_artwork_ogg(audio: Path, image: Path) -> bool:
@@ -1054,11 +1119,8 @@ def embed_artwork(audio: Path, image: Path, backend: str, ext: str) -> bool:
 
 def cleanup_yt_dlp_temps(directory: Path, ext: str):
     for f in directory.glob(f"*.temp.{ext}"):
-        try:
-            f.unlink()
+        if safe_unlink(f):
             print_temp(f"Removed leftover temp file: {f.name}")
-        except OSError as e:
-            print_warn(f"Could not remove {f.name}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -1358,7 +1420,7 @@ def fetch_playlist_artwork(
                         thumb_path, thumb_path, size):
                     print_art(f"{display} (cropped)")
                     return title, track_url, thumb_path
-                thumb_path.unlink(missing_ok=True)
+                safe_unlink(thumb_path)
 
         if cover_path is not None or get_cover() is not None:
             print_art_reuse(f"{display} (playlist cover)")
@@ -1523,43 +1585,51 @@ def run_download_pass(
     muxed   = 0
     skipped = 0
 
-    for audio_file in files_to_mux:
-        if album:
-            thumb = cover_path
-        else:
-            meta = probe_cache.get(audio_file) or probe_file_metadata(audio_file)
+    # The finally guarantees the thumbnails are removed however the loop ends.
+    try:
+        for audio_file in files_to_mux:
+            # One bad file must never abort the rest of the album.
+            try:
+                if album:
+                    thumb = cover_path
+                else:
+                    meta = probe_cache.get(audio_file) or probe_file_metadata(audio_file)
 
-            src_url = meta.get("comment") or meta.get("purl")
-            thumb   = by_url.get(src_url) if src_url else None
+                    src_url = meta.get("comment") or meta.get("purl")
+                    thumb   = by_url.get(src_url) if src_url else None
 
-            if thumb is None:
-                file_title = meta.get("title")
-                if file_title:
-                    thumb = by_title.get(file_title)
                     if thumb is None:
-                        lower = file_title.lower()
-                        thumb = next(
-                            (v for k, v in by_title.items()
-                             if k.lower() == lower),
-                            None
-                        )
+                        file_title = meta.get("title")
+                        if file_title:
+                            thumb = by_title.get(file_title)
+                            if thumb is None:
+                                lower = file_title.lower()
+                                thumb = next(
+                                    (v for k, v in by_title.items()
+                                     if k.lower() == lower),
+                                    None
+                                )
 
-        if not thumb or not thumb.exists():
-            print_skip(audio_file.name)
-            logger.warning("%sSKIP  %s", prefix, audio_file.name)
-            skipped += 1
-            continue
+                if not thumb or not thumb.exists():
+                    print_skip(audio_file.name)
+                    logger.warning("%sSKIP  %s", prefix, audio_file.name)
+                    skipped += 1
+                    continue
 
-        if embed_artwork(audio_file, thumb, backend, final_ext):
-            print_ok(audio_file.name)
-            logger.info("%sOK    %s", prefix, audio_file.name)
-            muxed += 1
-        else:
-            print_fail(f"Artwork embed failed: {audio_file.name}")
-            logger.error("%sFAIL  %s", prefix, audio_file.name)
-            skipped += 1
-
-    _cleanup(album, cover_path, all_thumbnails)
+                if embed_artwork(audio_file, thumb, backend, final_ext):
+                    print_ok(audio_file.name)
+                    logger.info("%sOK    %s", prefix, audio_file.name)
+                    muxed += 1
+                else:
+                    print_fail(f"Artwork embed failed: {audio_file.name}")
+                    logger.error("%sFAIL  %s", prefix, audio_file.name)
+                    skipped += 1
+            except Exception as e:
+                print_fail(f"Unexpected error on {audio_file.name}: {e}")
+                logger.exception("%sFAIL  %s (unexpected error)", prefix, audio_file.name)
+                skipped += 1
+    finally:
+        _cleanup(album, cover_path, all_thumbnails)
 
     summary = f"{prefix}Done. Muxed: {muxed} | Skipped/Failed: {skipped}"
     print_info(summary)
@@ -1744,11 +1814,11 @@ def _cleanup(album: bool, cover_path: Path | None, all_thumbnails: set[Path]):
     _pending_artwork.clear()          # this pass is over; nothing left to guard
     if album:
         if cover_path and cover_path.exists():
-            cover_path.unlink()
+            safe_unlink(cover_path)
     else:
         for p in all_thumbnails:
             if p.exists():
-                p.unlink()
+                safe_unlink(p)
 
 
 if __name__ == "__main__":

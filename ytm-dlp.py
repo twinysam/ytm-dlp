@@ -61,6 +61,7 @@ from datetime import datetime
 from typing import Optional
 
 import yt_dlp
+from yt_dlp.postprocessor.common import PostProcessor
 from colorama import Fore, Style, init as colorama_init
 
 # Optional: only needed to embed artwork into Ogg/Opus, where the Ogg muxer
@@ -185,6 +186,33 @@ def safe_unlink(path: Path, attempts: int = 10, delay: float = 0.5) -> bool:
             return False
     print_warn(f"Could not delete {path.name} (still locked) — remove it manually.")
     return False
+
+
+def _run_tool(cmd: list[str]) -> subprocess.CompletedProcess:
+    """
+    Run ffmpeg/ffprobe and capture their output as UTF-8.
+
+    text=True alone decodes with the locale codec, which is cp1252 on Windows.
+    cp1252 cannot decode some bytes that are perfectly valid UTF-8 (0x9D, the
+    last byte of a curly closing quote ”), and the failure happens inside
+    subprocess's reader thread, so it surfaced as a stray traceback plus
+    silently empty output rather than as an exception in this script.
+    """
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+
+
+# Why each file failed to get artwork, keyed by path, so the end-of-pass
+# summary can say more than "1 failed". Written and read on the main thread.
+_failure_reasons: dict[str, str] = {}
+
+# Every file in the whole run that did not end up with artwork; main() turns a
+# non-empty list into a non-zero exit code.
+_failed_files: list[tuple[str, str]] = []
+
+
+def _note_failure(path: Path, reason: str) -> None:
+    _failure_reasons[str(path)] = reason
 
 
 # ---------------------------------------------------------------------------
@@ -845,9 +873,13 @@ def image_dimensions(data: bytes) -> tuple[int, int]:
     return 0, 0
 
 
-def download_image(url: str, dest: Path, timeout: int = 20) -> bool:
+def _fetch_image(url: str, dest: Path, timeout: int = 20) -> str | None:
     """
     Download a thumbnail, validating it is a real, complete image.
+
+    Returns None on success, otherwise a short reason. Nothing is printed here,
+    so callers that try several candidate URLs can report once at the end
+    instead of warning about every candidate that was merely a fallback.
 
     Uses urlopen with an explicit timeout rather than urlretrieve, which offers
     no portable way to bound the transfer and could block indefinitely on a
@@ -860,19 +892,27 @@ def download_image(url: str, dest: Path, timeout: int = 20) -> bool:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             if getattr(response, "status", 200) != 200:
-                print_warn(f"Image request returned HTTP {response.status}")
-                return False
+                return f"HTTP {response.status}"
             with open(dest, "wb") as fh:
                 shutil.copyfileobj(response, fh, 64 * 1024)
     except Exception as e:
-        print_warn(f"Could not download image: {e}")
         safe_unlink(dest)                     # never leave a partial file behind
-        return False
+        return str(e)
 
-    mime = sniff_image_mime(dest)
-    if mime is None:
-        print_warn(f"Discarding non-image response from {url}")
+    if sniff_image_mime(dest) is None:
         safe_unlink(dest)
+        return "response was not an image"
+    if not dest.exists() or dest.stat().st_size == 0:
+        safe_unlink(dest)
+        return "empty file"
+    return None
+
+
+def download_image(url: str, dest: Path, timeout: int = 20) -> bool:
+    """Single-URL download that reports its own failure."""
+    error = _fetch_image(url, dest, timeout)
+    if error:
+        print_warn(f"Could not download image: {error}")
         return False
     return True
 
@@ -881,12 +921,21 @@ def download_first_available(urls: list[str], dest: Path) -> str | None:
     """
     Try each URL in order and return the first that yields a usable image.
 
-    Confirms the file really landed, not just that the fetch reported success.
+    An earlier candidate failing (YouTube often 404s the largest size) is
+    normal and only logged; a warning is printed only if every candidate fails.
     """
+    errors: list[str] = []
     for url in urls:
-        if download_image(url, dest) and dest.exists() and dest.stat().st_size > 0:
+        error = _fetch_image(url, dest)
+        if error is None:
+            if errors:
+                _log.info("Artwork: %d earlier candidate(s) failed (%s); used %s",
+                          len(errors), errors[-1], url)
             return url
-        safe_unlink(dest)
+        errors.append(error)
+    if errors:
+        print_warn(f"No artwork candidate could be downloaded "
+                   f"({len(errors)} tried; last error: {errors[-1]})")
     return None
 
 
@@ -903,12 +952,11 @@ def crop_to_square(src: Path, dest: Path, size: int) -> bool:
     os.close(fd)
     temp = Path(tmp_name)
     try:
-        proc = subprocess.run(
+        proc = _run_tool(
             ["ffmpeg", "-y", "-i", str(src),
              "-vf", f"crop='min(iw,ih)':'min(iw,ih)',scale={size}:{size}",
              "-frames:v", "1", "-q:v", "2",
-             str(temp), "-hide_banner", "-loglevel", "error"],
-            capture_output=True, text=True
+             str(temp), "-hide_banner", "-loglevel", "error"]
         )
         if proc.returncode != 0:
             detail = (proc.stderr or "").strip().splitlines()
@@ -943,19 +991,29 @@ def probe_file_metadata(path: Path) -> dict:
 
     Only audio-stream tags are merged: an attached picture carries its own
     `comment` ("Cover (front)") that would otherwise shadow the real URL.
+
+    "error" is None when ffprobe worked. When it did not, the other fields are
+    empty and "error" says why, so callers can tell "ffprobe failed" apart from
+    "this file has no artwork" — conflating the two hid a decoding bug.
     """
-    default = {"title": None, "comment": None, "purl": None, "has_artwork": False}
+    default = {"title": None, "comment": None, "purl": None,
+               "has_artwork": False, "error": None}
     try:
-        result = subprocess.run(
+        result = _run_tool(
             ["ffprobe", "-v", "error",
              "-show_entries",
              "format_tags=title,comment,purl:"
              "stream_tags=title,comment,purl:"
              "stream=codec_type",
              "-of", "json",
-             str(path)],
-            capture_output=True, text=True
+             str(path)]
         )
+        if result.returncode != 0:
+            lines = (result.stderr or "").strip().splitlines()
+            reason = lines[-1] if lines else f"ffprobe exit {result.returncode}"
+            _log.warning("ffprobe failed on %s: %s", path.name, reason)
+            return {**default, "error": reason}
+
         data    = json.loads(result.stdout or "{}")
         streams = data.get("streams") or []
 
@@ -973,27 +1031,39 @@ def probe_file_metadata(path: Path) -> dict:
             "comment":     tags.get("comment"),
             "purl":        tags.get("purl"),
             "has_artwork": any(s.get("codec_type") == "video" for s in streams),
+            "error":       None,
         }
-    except Exception:
-        return default
+    except Exception as e:
+        _log.exception("Could not probe %s", path.name)
+        return {**default, "error": f"{type(e).__name__}: {e}"}
 
 
-def _verify_muxed_output(path: Path, original: Path) -> bool:
+def _muxed_output_problem(path: Path, original: Path) -> str | None:
     """
     Confirm the muxed file is playable before it replaces the original.
     Guards against ffmpeg exiting non-zero yet still leaving an output file
     behind (it does exactly that when the input image is undecodable).
+
+    Returns None when the output is fine, otherwise the specific check that
+    failed.
     """
     if not path.exists() or path.stat().st_size == 0:
-        return False
+        return "output file is missing or empty"
     try:
         orig_size = original.stat().st_size
+        new_size  = path.stat().st_size
         # A successful tag/stream copy must not shrink the audio noticeably.
-        if orig_size and path.stat().st_size < orig_size * 0.9:
-            return False
-    except OSError:
-        return False
-    return probe_file_metadata(path)["has_artwork"]
+        if orig_size and new_size < orig_size * 0.9:
+            return (f"output is {new_size:,} bytes, under 90% of the original's "
+                    f"{orig_size:,}")
+    except OSError as e:
+        return f"could not size the output: {e}"
+    meta = probe_file_metadata(path)
+    if meta["error"]:
+        return f"ffprobe could not read the output ({meta['error']})"
+    if not meta["has_artwork"]:
+        return "no artwork stream found in the output"
+    return None
 
 
 MUX_ATTEMPTS = 4
@@ -1018,15 +1088,14 @@ def mux_artwork(audio: Path, image: Path, ext: str) -> bool:
         os.close(fd)
         temp = Path(tmp_name)
         try:
-            proc = subprocess.run(
+            proc = _run_tool(
                 ["ffmpeg", "-y",
                  "-i", str(audio), "-i", str(image),
                  # 0:a, not 0 — a source can carry a stray data stream
                  # (codec bin_data), which the mp4 muxer cannot write.
                  "-map", "0:a", "-map", "1",
                  "-c", "copy", "-disposition:v:0", "attached_pic",
-                 str(temp), "-hide_banner", "-loglevel", "error"],
-                capture_output=True, text=True
+                 str(temp), "-hide_banner", "-loglevel", "error"]
             )
             if proc.returncode != 0:
                 stderr = (proc.stderr or "").strip()
@@ -1038,22 +1107,28 @@ def mux_artwork(audio: Path, image: Path, ext: str) -> bool:
                     time.sleep(wait)
                     continue                      # finally removes this temp
                 lines = stderr.splitlines()
-                print_warn(
-                    f"ffmpeg refused to attach artwork: "
-                    f"{lines[-1] if lines else f'exit {proc.returncode}'}"
-                )
+                reason = (f"ffmpeg: {lines[-1]}" if lines
+                          else f"ffmpeg exited with code {proc.returncode}")
+                print_warn(f"ffmpeg refused to attach artwork: "
+                           f"{lines[-1] if lines else f'exit {proc.returncode}'}")
                 _log.error("ffmpeg failed for %s (exit %s):\n%s",
                            audio.name, proc.returncode, stderr or "(no stderr)")
+                _note_failure(audio, reason)
                 return False
-            if not _verify_muxed_output(temp, audio):
-                print_warn("ffmpeg produced an unusable output — keeping original file.")
-                _log.error("Muxed output for %s failed verification.", audio.name)
+            problem = _muxed_output_problem(temp, audio)
+            if problem:
+                print_warn(f"Muxed file failed verification ({problem}) — "
+                           f"keeping the original.")
+                _log.error("Muxed output for %s failed verification: %s",
+                           audio.name, problem)
+                _note_failure(audio, f"verification failed: {problem}")
                 return False
             temp.replace(audio)
             return True
         except Exception as e:
             print_warn(f"ffmpeg exception: {e}")
             _log.exception("ffmpeg exception while muxing %s", audio.name)
+            _note_failure(audio, f"exception while muxing: {e}")
             return False
         finally:
             safe_unlink(temp)
@@ -1085,6 +1160,7 @@ def embed_artwork_ogg(audio: Path, image: Path) -> bool:
         audio_file.save()
     except Exception as e:
         print_warn(f"Could not embed artwork: {e}")
+        _note_failure(audio, f"mutagen error: {e}")
         return False
 
     # Re-read to confirm the picture actually landed.
@@ -1092,9 +1168,11 @@ def embed_artwork_ogg(audio: Path, image: Path) -> bool:
         pics = OggOpus(str(audio)).get("METADATA_BLOCK_PICTURE") or []
         if not pics:
             print_warn("Artwork tag did not persist — keeping original file.")
+            _note_failure(audio, "artwork tag did not persist after writing")
             return False
     except Exception as e:
         print_warn(f"Could not verify embedded artwork: {e}")
+        _note_failure(audio, f"could not verify embedded artwork: {e}")
         return False
     return True
 
@@ -1105,10 +1183,16 @@ def embed_artwork(audio: Path, image: Path, backend: str, ext: str) -> bool:
     # HTML error page as cover art and still report success.
     if sniff_image_mime(image) is None:
         print_warn(f"{image.name} is not a readable image — skipping artwork.")
+        _note_failure(audio, f"{image.name} is not a readable image")
         return False
-    # `-map 0 -map 1` against a file that already carries an attached picture
-    # would add a *second* video stream, so never embed twice.
-    if probe_file_metadata(audio)["has_artwork"]:
+    # Skip files that already carry artwork. If ffprobe itself failed we cannot
+    # tell, so go ahead: the ffmpeg path maps only the audio stream (an old
+    # picture is dropped, never duplicated) and the Ogg path overwrites the tag.
+    meta = probe_file_metadata(audio)
+    if meta["error"]:
+        _log.warning("Could not check %s for existing artwork (%s) — embedding anyway.",
+                     audio.name, meta["error"])
+    elif meta["has_artwork"]:
         return True
     if backend == "ffmpeg":
         return mux_artwork(audio, image, ext)
@@ -1126,6 +1210,31 @@ def cleanup_yt_dlp_temps(directory: Path, ext: str):
 # ---------------------------------------------------------------------------
 # yt-dlp wrappers
 # ---------------------------------------------------------------------------
+
+class YearOnlyDatePP(PostProcessor):
+    """
+    Make the `date` tag a four-digit year.
+
+    FFmpegMetadata fills `date` from upload_date, a full YYYYMMDD string
+    ("20261210"), and for a YouTube Music track that is the day the video was
+    uploaded rather than the release. Setting meta_date overrides it: yt-dlp
+    treats any `meta_<tag>` field as an explicit value for that tag.
+
+    Preference order: release_year, release_date, then upload_date. Runs at
+    pre_process so the value is in place before FFmpegMetadata runs.
+    """
+
+    def run(self, info):
+        year = None
+        for key in ("release_year", "release_date", "upload_date"):
+            value = str(info.get(key) or "").strip()
+            if re.match(r"\d{4}", value):
+                year = value[:4]
+                break
+        if year:
+            info["meta_date"] = year
+        return [], info
+
 
 def build_ydl_opts(fmt: str, codec: str, container: str, browser: str,
                    retries: int, dry_run: bool,
@@ -1269,13 +1378,22 @@ def fetch_album_artwork(url: str, size: int, dry_run: bool,
     # Deliberately NOT "cover.jpg": that is a conventional file in an album
     # folder, and this script overwrote and then deleted it. Use a hidden,
     # content-addressed name so a user's own cover.jpg is never touched.
+    errors: list[str] = []
     for url in candidates:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
         cover = output_dir / f".ytm-cover_{digest}.jpg"
-        if download_image(url, cover):
+        error = _fetch_image(url, cover)
+        if error is None:
+            if errors:
+                # A larger size 404ing and a smaller one working is routine.
+                _log.info("Album cover: %d candidate(s) failed (%s); used %s",
+                          len(errors), errors[-1], url)
             print_success("Square artwork saved.")
             return cover
-    print_warn("Could not download album artwork — it will be skipped.")
+        errors.append(error)
+    print_warn(f"Could not download album artwork — it will be skipped "
+               f"({len(errors)} candidate(s) tried; last error: "
+               f"{errors[-1] if errors else 'none'}).")
     return None
 
 
@@ -1359,13 +1477,22 @@ def fetch_playlist_artwork(
         with cover_lock:
             if cover_path is not None:
                 return cover_path
+            cover_errors: list[str] = []
             for url in cover_candidates:
                 digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
                 candidate = output_dir / f".ytm-playlist-cover_{digest}.jpg"
-                if download_image(url, candidate):
+                error = _fetch_image(url, candidate)
+                if error is None:
+                    if cover_errors:
+                        _log.info("Playlist cover: %d candidate(s) failed (%s); used %s",
+                                  len(cover_errors), cover_errors[-1], url)
                     cover_path = candidate
                     all_thumbnails.add(candidate)
                     break
+                cover_errors.append(error)
+            else:
+                print_warn(f"Could not download the playlist cover "
+                           f"(last error: {cover_errors[-1] if cover_errors else 'none'}).")
         return cover_path
 
     if not per_track:
@@ -1518,6 +1645,7 @@ def run_download_pass(
                                   output_dir=output_dir)
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.add_post_processor(YearOnlyDatePP(ydl), when="pre_process")
                 ydl.download([url])
         except yt_dlp.utils.DownloadError as e:
             print_warn(f"yt-dlp reported errors during download: {e}")
@@ -1569,7 +1697,12 @@ def run_download_pass(
         if f.resolve() in existing_files:
             meta = probe_file_metadata(f)
             probe_cache[f] = meta
-            if not meta["has_artwork"]:
+            if meta["error"]:
+                print_warn(f"Could not read {f.name} with ffprobe ({meta['error']}) "
+                           f"— will try to embed anyway.")
+                logger.warning("%sffprobe failed on %s: %s", prefix, f.name, meta["error"])
+                files_lacking_art.append(f)
+            elif not meta["has_artwork"]:
                 files_lacking_art.append(f)
 
     files_to_mux = sorted(
@@ -1584,16 +1717,22 @@ def run_download_pass(
     print_info(f"{prefix}Muxing artwork into {len(files_to_mux)} file(s)...")
     muxed   = 0
     skipped = 0
+    failures: list[tuple[str, str]] = []      # (file name, reason)
 
     # The finally guarantees the thumbnails are removed however the loop ends.
     try:
         for audio_file in files_to_mux:
             # One bad file must never abort the rest of the album.
             try:
+                skip_reason = "no matching artwork found for this track"
                 if album:
                     thumb = cover_path
+                    if thumb is None or not thumb.exists():
+                        skip_reason = "the album cover could not be downloaded"
                 else:
                     meta = probe_cache.get(audio_file) or probe_file_metadata(audio_file)
+                    if meta.get("error"):
+                        skip_reason = f"could not read its tags ({meta['error']})"
 
                     src_url = meta.get("comment") or meta.get("purl")
                     thumb   = by_url.get(src_url) if src_url else None
@@ -1612,7 +1751,8 @@ def run_download_pass(
 
                 if not thumb or not thumb.exists():
                     print_skip(audio_file.name)
-                    logger.warning("%sSKIP  %s", prefix, audio_file.name)
+                    logger.warning("%sSKIP  %s — %s", prefix, audio_file.name, skip_reason)
+                    failures.append((audio_file.name, skip_reason))
                     skipped += 1
                     continue
 
@@ -1621,12 +1761,15 @@ def run_download_pass(
                     logger.info("%sOK    %s", prefix, audio_file.name)
                     muxed += 1
                 else:
+                    why = _failure_reasons.pop(str(audio_file), "reason not recorded")
                     print_fail(f"Artwork embed failed: {audio_file.name}")
-                    logger.error("%sFAIL  %s", prefix, audio_file.name)
+                    logger.error("%sFAIL  %s — %s", prefix, audio_file.name, why)
+                    failures.append((audio_file.name, why))
                     skipped += 1
             except Exception as e:
                 print_fail(f"Unexpected error on {audio_file.name}: {e}")
                 logger.exception("%sFAIL  %s (unexpected error)", prefix, audio_file.name)
+                failures.append((audio_file.name, f"unexpected error: {e}"))
                 skipped += 1
     finally:
         _cleanup(album, cover_path, all_thumbnails)
@@ -1634,6 +1777,15 @@ def run_download_pass(
     summary = f"{prefix}Done. Muxed: {muxed} | Skipped/Failed: {skipped}"
     print_info(summary)
     logger.info(summary)
+
+    if failures:
+        print_warn(f"{prefix}{len(failures)} file(s) did not get artwork:")
+        for name, why in failures:
+            print_fail(f"{name}  —  {why}")
+            logger.error("%sNO ARTWORK  %s — %s", prefix, name, why)
+        print_info("Run the same command again to retry; files that already "
+                   "have artwork are skipped.")
+        _failed_files.extend(failures)
 
 
 # ---------------------------------------------------------------------------
@@ -1783,6 +1935,11 @@ def main():
 
     if total_jobs > 1:
         print_header(f"All {total_jobs} job(s) complete.")
+
+    # Non-zero exit when any file ended up without artwork, so scripts and
+    # `$LASTEXITCODE` can tell a clean run from one that needs a retry.
+    if _failed_files:
+        sys.exit(1)
 
 
 # ---------------------------------------------------------------------------

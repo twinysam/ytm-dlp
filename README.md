@@ -13,7 +13,7 @@ A Python script for downloading YouTube Music albums and playlists as high-quali
   - **Playlists**: each track is matched to its own artwork (see [How artwork works](#how-artwork-works))
 - Artwork is always square (never a 16:9 thumbnail), 600×600 by default
 - Embeds artwork into `.m4a` with ffmpeg, and into `.opus` with mutagen
-- Sets `date` to the release year only, and `track_number` from the playlist index
+- Sets `date` to a four-digit year only (release year, else release date, else upload date) — never a full `20261210`-style date — and `track_number` from the playlist index
 - Output names are `03 - Song Title.m4a` for playlists and `Song Title.m4a` for a single video
 - **Multi-job** commands: several URLs in one run, each with its own `--dir` / `--ts` / `--cd`
 - **Multi-disc** albums via `--cd`
@@ -22,6 +22,7 @@ A Python script for downloading YouTube Music albums and playlists as high-quali
 - Thumbnails are downloaded concurrently, with progress shown as each one finishes
 - A failure on one file never stops the rest of the album
 - Locked files (Windows Defender, the Search indexer) are retried rather than crashing the run
+- Ends with a per-file list of any track that did not get artwork and why, and exits non-zero so a retry is easy to spot
 - `--dry-run`, `--log`, `--ts`, and `-h` / `--help`
 
 ---
@@ -352,6 +353,12 @@ Windows Defender or the Search indexer is briefly holding a freshly written file
 - continuing with the next track if one still fails, and printing a warning naming any file it could not delete
 
 If files are still affected, re-run the same command; leftover `ytmmux_*.temp.m4a` / `*.temp.m4a` files are cleaned up automatically. To prevent it altogether, add your music folder as an exclusion in Windows Security → Virus & threat protection → Manage settings → Exclusions.
+
+### `UnicodeDecodeError: 'charmap' codec can't decode byte ...` and an artwork failure
+Older versions read ffmpeg/ffprobe output with Windows' default codec (cp1252), which cannot decode some characters that are valid UTF-8, such as the curly closing quote `”` in a title. The file was then wrongly reported as having no artwork. Current versions read that output as UTF-8, so update the script and re-run in the same folder. Until then, `$env:PYTHONUTF8=1` before the command works around it.
+
+### The failure summary and exit code
+If any file does not end up with artwork, the run ends with a list of each file and the specific reason (for example a failed ffmpeg step, a verification check, or no artwork match), then `Run the same command again to retry`. The script also exits with code 1 in that case, so `$LASTEXITCODE` in PowerShell is non-zero. A fully successful run exits 0.
 
 ### Where do I find the full ffmpeg error?
 The console shows only the last line. Run with `--log` and the **complete** ffmpeg output for any failed file is written to the log.
